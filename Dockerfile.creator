@@ -1,0 +1,74 @@
+# syntax=docker/dockerfile:1
+# Build Qt Creator on Debian bookworm against the Qt produced by `make build`.
+#
+# The Qt install tree is supplied as the named build context "qt":
+#   docker build -f Dockerfile.creator \
+#       --build-context qt=./qt6 \
+#       --target artifacts --output type=local,dest=qtcreator .
+#
+FROM debian:bookworm AS builder
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG QTC_VERSION=21.0.1
+# Must match the prefix Qt was configured with (see Dockerfile / Makefile).
+ARG QT_PREFIX=/home/marcus/projects/github/qt_docker_dev/qt6
+ARG QTC_PREFIX=/home/marcus/projects/github/qt_docker_dev/qtcreator
+ARG BUILD_TYPE=Release
+ARG JOBS=0
+# Go is required by Qt Creator's CmdBridge; bookworm's golang is too old.
+# (go auto-fetches a newer toolchain if go.mod demands one.)
+ARG GO_VERSION=1.23.4
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl xz-utils \
+        cmake ninja-build pkg-config python3 git \
+        libssl-dev libglib2.0-dev libdbus-1-dev libfontconfig1-dev \
+        libfreetype-dev libharfbuzz-dev libpng-dev libicu-dev \
+        libgl-dev libegl-dev libvulkan-dev libxkbcommon-dev \
+        libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev \
+        libxcb-cursor-dev libwayland-dev libyaml-cpp-dev \
+        libclang-dev llvm-dev clang \
+        libsecret-1-dev libelf-dev libdw-dev libzstd-dev zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    arch="$(dpkg --print-architecture)"; \
+    curl -fL --retry 5 -o /tmp/go.tgz "https://go.dev/dl/go${GO_VERSION}.linux-${arch}.tar.gz"; \
+    tar -C /usr/local -xzf /tmp/go.tgz; \
+    rm /tmp/go.tgz
+ENV PATH="/usr/local/go/bin:${PATH}"
+
+# Qt from the host, placed at its original prefix.
+COPY --from=qt / ${QT_PREFIX}/
+
+WORKDIR /src
+RUN set -eux; \
+    major_minor="${QTC_VERSION%.*}"; \
+    url="https://download.qt.io/official_releases/qtcreator/${major_minor}/${QTC_VERSION}/qt-creator-opensource-src-${QTC_VERSION}.tar.xz"; \
+    curl -fL --retry 5 -o qtc.tar.xz "$url"; \
+    tar -xf qtc.tar.xz; \
+    rm qtc.tar.xz; \
+    mv "qt-creator-opensource-src-${QTC_VERSION}" qtc-src
+
+WORKDIR /build
+RUN cmake -S /src/qtc-src -B . -GNinja \
+        -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
+        -DCMAKE_PREFIX_PATH="${QT_PREFIX}" \
+        -DCMAKE_INSTALL_PREFIX="${QTC_PREFIX}" \
+        -DWITH_DOCS=OFF -DBUILD_DEVELOPER_DOCS=OFF \
+        -DBUILD_TESTING=OFF -DWITH_TESTS=OFF
+
+RUN cmake --build . --parallel "${JOBS}"
+RUN cmake --install .
+
+# Launcher that points at the host-installed Qt.
+RUN printf '%s\n' '#!/bin/sh' \
+        'here="$(cd "$(dirname "$0")" && pwd)"' \
+        "export LD_LIBRARY_PATH=\"${QT_PREFIX}/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\"" \
+        'exec "$here/bin/qtcreator" "$@"' > "${QTC_PREFIX}/run.sh" \
+    && chmod +x "${QTC_PREFIX}/run.sh"
+
+# Only the install tree; export with --output type=local.
+FROM scratch AS artifacts
+ARG QTC_PREFIX=/home/marcus/projects/github/qt_docker_dev/qtcreator
+COPY --from=builder ${QTC_PREFIX}/ /
